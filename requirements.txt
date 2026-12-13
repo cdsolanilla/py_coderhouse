@@ -1,4 +1,4 @@
-flask
-flask-cors
-uwsgi
-pytz
+openai>=3,<4
+anthropic>=2,<3
+pydantic>=2,<3
+python-dotenv>=1

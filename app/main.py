@@ -1,95 +1,52 @@
+"""Script de validación: una pregunta corta en modo normal y en modo streaming."""
+
 import asyncio
 import logging
-import random
 import time
+from pathlib import Path
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s.%(msecs)03d | %(message)s",
-    datefmt="%H:%M:%S",
-)
-log = logging.getLogger("orquestador")
+from dotenv import load_dotenv
 
-TIMEOUT_S = 2.0
+from manager import AsyncLLMManager, ConfigError
+from schemas import ChatMessage
 
-
-# --- 1. Simulamos llamadas a distintos modelos (I/O-bound) ---
-async def _fake_model(name: str, latency: float) -> dict:
-    log.info(f"[{name}] inicia (latencia simulada {latency:.2f}s)")
-    await asyncio.sleep(latency)                 # await, NO time.sleep (bloquearía el loop)
-    log.info(f"[{name}] termina")
-    return {"model": name, "ok": True, "latency": latency}
-
-async def gpt_4_call() -> dict:
-    return await _fake_model("gpt-4", 0.8)
-
-async def claude_3_call() -> dict:
-    return await _fake_model("claude-3", 1.5)
-
-async def local_llama_call() -> dict:
-    return await _fake_model("local-llama", 3.0)  # supera el timeout a propósito
+PREGUNTA = "¿Qué es la entropía?"
 
 
-# --- 2. Wrapper de resiliencia: semáforo + timeout + captura de error ---
-async def run_with_limits(name: str, coro_fn, sem: asyncio.Semaphore | None = None) -> dict:
-    async def _run() -> dict:
-        try:
-            async with asyncio.timeout(TIMEOUT_S):   # el timeout corre DENTRO del semáforo
-                return await coro_fn()
-        except TimeoutError:
-            log.warning(f"[{name}] TIMEOUT: superó {TIMEOUT_S}s")
-            return {"model": name, "ok": False, "error": "timeout"}
+async def main() -> None:
+    load_dotenv(Path(__file__).parent / ".env")
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s | %(message)s")
 
-    if sem is None:
-        return await _run()
-    async with sem:                                  # respeta el límite de concurrencia
-        return await _run()
+    try:
+        manager = AsyncLLMManager()
+        client = manager.get_client()
+    except ConfigError as exc:
+        print(f"Error de configuración: {exc}")
+        return
 
+    messages = [
+        ChatMessage(role="system", content="Respondé en español, en un párrafo breve."),
+        ChatMessage(role="user", content=PREGUNTA),
+    ]
 
-# --- 3. Demo A: las 3 llamadas disparadas a la vez con gather ---
-async def demo_modelos() -> list[dict]:
-    log.info("=== Demo A: 3 modelos en paralelo ===")
-    return await asyncio.gather(
-        run_with_limits("gpt-4", gpt_4_call),
-        run_with_limits("claude-3", claude_3_call),
-        run_with_limits("local-llama", local_llama_call),
-        return_exceptions=True,
-    )
+    async with client:
+        print(f"Proveedor: {manager.provider} | Modelo: {client.config.model}")
+        print(f"Pregunta: {PREGUNTA}\n")
 
-
-# --- 4. Demo B: 10 simulaciones, máximo 2 a la vez ---
-async def demo_semaforo(n: int = 10, limite: int = 2) -> list[dict]:
-    log.info(f"=== Demo B: {n} llamadas, máximo {limite} concurrentes ===")
-    sem = asyncio.Semaphore(limite)
-
-    def make_call(i: int):
-        return lambda: _fake_model(f"sim-{i}", random.uniform(0.3, 2.5))
-
-    tasks = [run_with_limits(f"sim-{i}", make_call(i), sem) for i in range(n)]
-    return await asyncio.gather(*tasks, return_exceptions=True)
-
-
-def resumen(titulo: str, resultados: list, elapsed: float) -> None:
-    ok = [r for r in resultados if isinstance(r, dict) and r.get("ok")]
-    fallidos = [r for r in resultados if not (isinstance(r, dict) and r.get("ok"))]
-    print(f"\n{titulo}: OK {len(ok)}/{len(resultados)} en {elapsed:.2f}s")
-    for f in fallidos:
-        if isinstance(f, dict):
-            print(f"  Falló: {f['model']} -> {f['error']}")
+        print("=== Modo normal (generate) ===")
+        inicio = time.perf_counter()
+        resp = await client.generate(messages)
+        if resp.ok:
+            print(resp.content)
         else:
-            print(f"  Falló con excepción: {f!r}")
-    print()
+            print(f"[{resp.error_type}] {resp.error}")
+        print(f"({time.perf_counter() - inicio:.2f}s)\n")
 
-
-# --- 5. Punto de entrada ---
-async def main():
-    inicio = time.perf_counter()
-    resultados = await demo_modelos()
-    resumen("Demo A", resultados, time.perf_counter() - inicio)
-
-    inicio = time.perf_counter()
-    resultados = await demo_semaforo()
-    resumen("Demo B", resultados, time.perf_counter() - inicio)
+        print("=== Modo streaming (stream) ===")
+        inicio = time.perf_counter()
+        async for token in client.stream(messages):
+            print(token, end="", flush=True)
+        print(f"\n({time.perf_counter() - inicio:.2f}s)")
 
 
 if __name__ == "__main__":
